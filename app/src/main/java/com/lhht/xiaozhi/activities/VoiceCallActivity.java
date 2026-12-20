@@ -903,10 +903,19 @@ public class VoiceCallActivity extends AppCompatActivity implements WebSocketMan
             // 之前写死只从 tts 正文里抠 emoji，llm 消息整个被丢掉了
             String emotion = jsonMessage.optString("emotion", "");
             if (!emotion.isEmpty()) {
-                updateEmotionByName(emotion);
+                // intensity 可选：0~1，缺省按 1（完整表情）处理
+                float intensity = (float) jsonMessage.optDouble("intensity", 1.0);
+                updateEmotionByName(emotion, intensity);
             }
 
             switch (type) {
+                case "thinking":
+                    // 服务端思考状态事件：{"type":"thinking","active":true/false}
+                    if (eyeView != null) {
+                        eyeView.setThinking(jsonMessage.optBoolean("active", false));
+                    }
+                    break;
+
                 case "stt":
                     String recognizedText = jsonMessage.getString("text");
                     if (recognizedText != null && !recognizedText.trim().isEmpty() && speechStartTime == 0) {
@@ -1071,9 +1080,9 @@ public class VoiceCallActivity extends AppCompatActivity implements WebSocketMan
      *
      * <p>{@link EyeView} 内部会自己切回主线程，这里不用再 post。
      */
-    private void updateEmotionByName(String name) {
+    private void updateEmotionByName(String name, float intensity) {
         if (eyeView == null) return;
-        eyeView.setEmotionByName(name);
+        eyeView.setEmotionByName(name, intensity);
     }
 
     /**
