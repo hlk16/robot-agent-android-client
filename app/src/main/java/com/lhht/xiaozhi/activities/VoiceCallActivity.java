@@ -834,9 +834,20 @@ public class VoiceCallActivity extends AppCompatActivity implements WebSocketMan
         }
         final int outCount = points;
 
+        // 眼睛做语音联动：取本帧峰值归一化成 [0,1]，轻微膨胀 + 柔光变亮
+        float maxAbs = 0f;
+        for (int i = 0; i < points; i++) {
+            float a = Math.abs(out[i]);
+            if (a > maxAbs) maxAbs = a;
+        }
+        final float voiceLevel = Math.min(1f, maxAbs * 2.4f);
+
         mainHandler.post(() -> {
             if (aiWaveformView != null) {
                 aiWaveformView.setAmplitudes(out, outCount);
+            }
+            if (eyeView != null) {
+                eyeView.setVoiceLevel(voiceLevel);
             }
         });
     }
@@ -846,6 +857,9 @@ public class VoiceCallActivity extends AppCompatActivity implements WebSocketMan
         mainHandler.post(() -> {
             if (aiWaveformView != null) {
                 aiWaveformView.setAmplitudes(null, 0);
+            }
+            if (eyeView != null) {
+                eyeView.setVoiceLevel(0f);
             }
         });
     }

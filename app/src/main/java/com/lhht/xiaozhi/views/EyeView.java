@@ -5,6 +5,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.RectF;
 import android.os.Looper;
 import android.util.AttributeSet;
 import android.util.Log;
@@ -15,18 +16,22 @@ import android.view.View;
 import java.util.Locale;
 
 /**
- * Nomi 风格的表情眼睛。
+ * 蔚来 NOMI 风格的描边表情眼睛。
  *
- * <p>没有眼白、没有瞳孔 —— 参考图里的机器人眼睛本身就是一块纯白形状，
- * 所有"表情"都靠这一个形状的变化表达。
+ * <p>纯黑底上没有眼白、没有瞳孔，只有两条白色圆头描边弧线 ——
+ * 和 NOMI 一样，所有情绪都靠"眼睛这条线怎么弯"来表达。
  *
- * <p><b>眼型怎么画</b>：不是圆角矩形，而是「上眼睑一条三次贝塞尔 + 下眼睑一条三次贝塞尔」
- * 围成的闭合轮廓。关键是让两条曲线在眼角处的切线都指向竖直方向，
- * 于是轮廓在每个眼角都平滑过渡、不会出现尖角，
- * 而两端自然收成一个带点尖的眼角。
+ * <p><b>眼型怎么画</b>：每只眼是一条椭圆弧（{@code Path.addArc}），
+ * 用描边 + 圆头线帽画成粗细均匀的白线，而不是实心色块。
+ * 弧的参数只有两个：
+ * <ul>
+ *   <li>{@code arcSpan}（张角）：180° 是参考图里向上拱起的笑眼（∩）；
+ *       215° 左右是睁开的眼睛；360° 是惊讶的圆眼（O）；</li>
+ *   <li>{@code heightScale}（拱高）：压扁到接近 0 就是闭眼/眨眼的一条横线。</li>
+ * </ul>
  *
- * <p>这么做的收益是<b>所有形态参数都连续</b>：弯月眼（∩）不是另一套画法，
- * 只是"高度压扁 + 两端下沉"的同一个轮廓，所以情绪之间可以平滑插值，不会跳。
+ * <p>这两个参数以及宽高缩放、倾斜、位移都是连续量，所以情绪之间可以平滑插值，
+ * 眨眼也只是把拱高平滑压到 0 再弹回来，不需要切换图元。
  *
  * <p>动画用 {@link Choreographer} 逐帧驱动，而不是堆一堆 ValueAnimator：
  * 注视点、眼睑开合、情绪插值这些状态是连续演进的，用并行的动画器很难协调，
@@ -75,22 +80,46 @@ public class EyeView extends View {
     //
     // 视图必须比"眼睛本身占的范围"大出一圈，否则视线跟随会把眼睛移动出画布边界，
     // 被 View 自身的 Canvas 裁掉（View 画不出自己的 bounds）。
-    // 需要的余量 = 最大视线位移 + 辉光外扩：
-    //   水平 0.80×50 + 25×0.30 ≈ 47.5dp，垂直 0.35×74 + 37×0.30 ≈ 37dp
-    // 所以按 280×160dp 的视图、50×74dp 的眼睛来配比例。
-    private static final float EYE_WIDTH_RATIO = 0.179f;  // 单只眼宽 / 视图宽 ≈ 50dp
-    private static final float EYE_HEIGHT_RATIO = 0.46f;  // 单只眼高 / 视图高 ≈ 74dp
-    private static final float EYE_GAP_RATIO = 2.40f;     // 两只眼中心距 / 单眼宽 ≈ 120dp
-
+    private static final float EYE_WIDTH_RATIO = 0.225f;  // 单只眼宽 / 视图宽 ≈ 67dp
+    private static final float EYE_HEIGHT_RATIO = 0.48f;  // 单只眼高 / 视图高 ≈ 82dp
     /**
-     * 眼型控制点向内的水平收拢比例。
-     * 0 = 上下眼睑接近平直（两端尖、中间鼓），越大顶/底越平。
-     * 真实眼角本来就带点尖，所以这个值不宜太大。
+     * 两只眼中心距 / 单眼宽。
+     * NOMI 的眼距偏宽才显呆萌；之前实心胶囊用 2.4 太散，描边弧线用 1.9 刚好。
      */
-    private static final float CORNER_SHARPNESS = 0.35f;
+    private static final float EYE_GAP_RATIO = 1.9f;
 
-    /** 三次贝塞尔在中点的高度只到控制点高度的 0.75，换算时要除掉。 */
-    private static final float BEZIER_MID_RATIO = 0.75f;
+    /** 描边线宽 / 单眼宽。参考图里线宽约是弧宽的 13%，圆头收尾。 */
+    private static final float STROKE_WIDTH_RATIO = 0.13f;
+
+    // ---- 弧线参数（角度/比例）----
+    /** NOMI 待机睁眼：整圈竖直椭圆描边，像两个「0 0」。 */
+    private static final float SPAN_OVAL = 360f;
+    /** 笑眼 ∩：正好半椭圆，和参考图一致。 */
+    private static final float SPAN_SMILE = 180f;
+    /** 待机眼睛的宽度比例：窄一点、高一点，才像 NOMI 的竖椭圆。 */
+    private static final float NEUTRAL_WIDTH_SCALE = 0.74f;
+
+    // ---- 待机自发小动作（idle director）----
+    // 参考 NOMI / 机器人眼睛动效的通用做法：待机不是完全静止，而是每隔几秒
+    // 自发做一次短促的小动作（扫视、偷笑、好奇、双眨眼），动作之间留随机间隔。
+    private static final long IDLE_MIN_GAP_MS = 2200L;
+    private static final long IDLE_MAX_GAP_MS = 5200L;
+    /** 情绪切回中性后先安静这么久，避免刚说完话立刻乱动。 */
+    private static final long IDLE_SETTLE_MS = 1200L;
+    /** 连眨两下时第二下的间隔。 */
+    private static final long IDLE_DOUBLE_BLINK_GAP_MS = 170L;
+    private static final float IDLE_GAZE_TAU_MS = 85f;
+
+    private static final int IDLE_NONE = 0;
+    private static final int IDLE_LOOK_LEFT = 1;
+    private static final int IDLE_LOOK_RIGHT = 2;
+    private static final int IDLE_LOOK_UP = 3;
+    private static final int IDLE_SMILE = 4;
+    private static final int IDLE_CURIOUS = 5;
+    private static final int IDLE_WINK = 6;
+    private static final int IDLE_DOUBLE_BLINK = 7;
+    private static final int IDLE_TWINKLE = 8;
+    private static final int IDLE_STRETCH = 9;
 
     // ================================================================
     //  动画节奏
@@ -115,22 +144,26 @@ public class EyeView extends View {
      */
     private static final float EMOTION_TAU_MS = 90f;
 
-    // ---- 光晕 ----
-    // 用「叠两层放大的形状」做辉光，不用 BlurMaskFilter / setShadowLayer ——
-    // 那两个会把视图强制切到软件层渲染，代价比多画两遍路径高得多。
-    private static final float[] HALO_SCALE = {1.30f, 1.14f};
-    private static final int[] HALO_ALPHA = {16, 42};
+    /** 说话时眼睛随音量的轻微膨胀比例。 */
+    private static final float SPEECH_SCALE = 0.03f;
+    /** 说话时线宽略微变粗，像屏息/发光更亮一点。 */
+    private static final float SPEECH_STROKE_BOOST = 0.12f;
+    /** 音量平滑时间常数。 */
+    private static final float SPEECH_TAU_MS = 70f;
+    /** 超过这么久没收到音量更新就认为没在说话，自动回落。 */
+    private static final long SPEECH_TIMEOUT_MS = 350L;
 
     // ---- 默认尺寸（wrap_content 时用）----
     private static final float DEFAULT_WIDTH_DP = 280f;
     private static final float DEFAULT_HEIGHT_DP = 160f;
 
     private final Paint eyePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    /** 小装饰（话筒、爱心、泪滴、Zzz 等）用的细一档描边。 */
+    private final Paint accentPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     /** 复用，绝不在 onDraw 里 new —— 每帧重建 Path 会把主线程拖垮。 */
     private final Path eyePath = new Path();
-
-    /** 闭眼时至少保留的厚度（半高）。归零的话眼睛会缩成一条看不见的线。 */
-    private float minHalfHeight;
+    private final Path accentPath = new Path();
+    private final RectF arcRect = new RectF();
 
     // ---- 当前形态（逐帧向目标插值）----
     private final Expression leftExpr = new Expression();
@@ -141,7 +174,7 @@ public class EyeView extends View {
 
     private Emotion emotion = Emotion.NEUTRAL;
 
-    /** 眨眼带来的额外开合：[0,1]，1 = 没在眨。会和情绪自身的开合相乘。 */
+    /** 眨眼带来的额外开合：[0,1]，1 = 没在眨。会把弧线拱高压扁，0 时成一条横线。 */
     private float blinkLid = 1f;
     /** 本次眨眼的起始时刻，负值表示当前没在眨。 */
     private long blinkStartedAt = -1L;
@@ -149,6 +182,31 @@ public class EyeView extends View {
     private long nextBlinkAt;
     /** 呼吸相位，[0,1)。 */
     private float breathPhase;
+
+    /** 说话音量目标值 [0,1]，由外部音频回调写入。 */
+    private float targetVoiceLevel;
+    /** 平滑后的音量，绘制用。 */
+    private float voiceLevel;
+    /** 最近一次收到音量更新的时刻（单调时钟），用于自动回落。 */
+    private long lastVoiceUpdateAt = -1L;
+
+    /** 当前情绪已经持续了多久（毫秒），用于大笑弹动等二级动作。 */
+    private long emotionAgeMs;
+    /** 最近一次设置情绪的时刻，用来判断待机是否已经安静下来。 */
+    private long emotionSetAt;
+
+    // ---- 待机自发动作状态 ----
+    private long nextIdleAt;
+    private int idleAction = IDLE_NONE;
+    private long idleStartedAt;
+    private long idleDurationMs;
+    /** 待机动作附加的视线偏移（叠加在人脸追踪的视线上），[-1,1]。 */
+    private float idleGazeTargetX;
+    private float idleGazeTargetY;
+    private float idleGazeX;
+    private float idleGazeY;
+    /** 双眨眼第二下的时刻，负值表示没有排期。 */
+    private long secondBlinkAt = -1L;
 
     // ---- 视线跟随 ----
     /** 目标视线，用户视角 [-1,1]，由人脸追踪写入。 */
@@ -165,11 +223,13 @@ public class EyeView extends View {
     /**
      * 视线的最大位移，相对单眼宽/高。
      *
-     * <p>人脸一般只在画面中间附近移动，归一化后的 nx 通常只有 ±0.3 左右，
-     * 所以分两步放大：先在 {@link #setGazeTarget} 里乘增益，再在这里乘位移范围。
+     * <p>原来 0.80 相对眼宽，最大位移接近一整只眼，看起来像两张贴纸在屏幕上滑。
+     * 压低到 0.45 / 0.16 后，眼神跟手但仍然像"眼珠在眼窝里转"。
+     * 人脸一般在画面中间，nx 通常只有 ±0.3，所以先在
+     * {@link #setGazeTarget} 里乘增益，再在这里乘位移范围。
      */
-    private static final float GAZE_X_RANGE = 0.80f;
-    private static final float GAZE_Y_RANGE = 0.35f;
+    private static final float GAZE_X_RANGE = 0.45f;
+    private static final float GAZE_Y_RANGE = 0.16f;
 
     /**
      * 呈现层的夸张系数。
@@ -196,27 +256,24 @@ public class EyeView extends View {
     /**
      * 一只眼睛的形态参数。
      *
-     * <p>全部是相对值（相对视图尺寸），这样换布局尺寸不用改任何数字。
+     * <p>全部是连续量，换布局尺寸不用改任何数字。
      */
     private static final class Expression {
-        /** 上眼睑开合 [0,1]，1 = 完全睁开。下眼睑不跟着动。 */
-        float lidOpen = 1f;
+        /** 椭圆弧张角（度）：180 = ∩ 笑眼，360 = 竖椭圆待机眼。 */
+        float arcSpan = SPAN_OVAL;
         /** 整只眼的宽度缩放。 */
-        float widthScale = 1f;
-        /** 整只眼的高度缩放。 */
+        float widthScale = NEUTRAL_WIDTH_SCALE;
+        /** 弧拱高度缩放；眨眼时再乘 blinkLid，压到 0 就成一条横线。 */
         float heightScale = 1f;
-        /** 上弯程度：两端相对中间下沉的量（相对眼高）。弯月眼就靠它。 */
-        float bow = 0f;
-        /** 倾斜：正值 = 左端低、右端高（相对眼高）。 */
+        /** 倾斜角度（度）：正值 = 左端低、右端高。 */
         float tilt = 0f;
         /** 整体上下偏移（相对眼高），正值向下。 */
         float offsetY = 0f;
 
         void copyFrom(Expression o) {
-            lidOpen = o.lidOpen;
+            arcSpan = o.arcSpan;
             widthScale = o.widthScale;
             heightScale = o.heightScale;
-            bow = o.bow;
             tilt = o.tilt;
             offsetY = o.offsetY;
         }
@@ -250,12 +307,17 @@ public class EyeView extends View {
 
     private void init() {
         eyePaint.setColor(Color.WHITE);
-        eyePaint.setStyle(Paint.Style.FILL);
-        eyePaint.setAntiAlias(true);
+        eyePaint.setStyle(Paint.Style.STROKE);
+        eyePaint.setStrokeCap(Paint.Cap.ROUND);
+        eyePaint.setStrokeJoin(Paint.Join.ROUND);
 
-        minHalfHeight = dp(1.5f);
+        accentPaint.setColor(Color.WHITE);
+        accentPaint.setStyle(Paint.Style.STROKE);
+        accentPaint.setStrokeCap(Paint.Cap.ROUND);
+        accentPaint.setStrokeJoin(Paint.Join.ROUND);
 
         setEmotionInternal(Emotion.NEUTRAL);
+        nextIdleAt = nowMs() + IDLE_SETTLE_MS + randomIdleGap();
         // 初始就位，避免进场时从"零形态"展开
         leftExpr.copyFrom(targetLeft);
         rightExpr.copyFrom(targetRight);
@@ -367,10 +429,42 @@ public class EyeView extends View {
         return v < lo ? lo : (v > hi ? hi : v);
     }
 
+    /**
+     * 设置 AI 说话音量 [0,1]，驱动眼睛随语音轻微膨胀、线宽变粗。
+     *
+     * <p>由音频解码/播放回调传入即可，不需要调用方节流；内部会平滑，
+     * 并且超过 {@link #SPEECH_TIMEOUT_MS} 没更新会自动回落到 0。
+     * 可在任意线程调用。
+     */
+    public void setVoiceLevel(float level) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            post(() -> setVoiceLevel(level));
+            return;
+        }
+        targetVoiceLevel = clamp(level, 0f, 1f);
+        lastVoiceUpdateAt = nowMs();
+    }
+
     private void setEmotionInternal(Emotion emotion) {
+        long now = nowMs();
+        if (idleAction != IDLE_NONE) {
+            cancelIdleAction();
+        }
+        boolean changed = this.emotion != emotion;
         this.emotion = emotion;
         applyEmotion(emotion, targetLeft, true);
         applyEmotion(emotion, targetRight, false);
+        emotionSetAt = now;
+        if (emotion == Emotion.NEUTRAL) {
+            nextIdleAt = now + IDLE_SETTLE_MS + randomIdleGap();
+        }
+        if (changed) {
+            emotionAgeMs = 0L;
+            // 换表情时顺手眨一下，像"反应过来"，也比眼型直接干变自然
+            if (running && blinkStartedAt < 0L) {
+                blinkStartedAt = now;
+            }
+        }
     }
 
     // ================================================================
@@ -524,11 +618,10 @@ public class EyeView extends View {
      *                  所以必须分开算，不能一套参数两只眼共用。
      */
     private static void applyEmotion(Emotion emotion, Expression out, boolean isLeftEye) {
-        // 先归零，再按情绪改 —— 避免上一次情绪的参数残留
-        out.lidOpen = 1f;
-        out.widthScale = 1f;
+        // 先复位成待机形态（竖直椭圆描边 0 0），再按情绪改
+        out.arcSpan = SPAN_OVAL;
+        out.widthScale = NEUTRAL_WIDTH_SCALE;
         out.heightScale = 1f;
-        out.bow = 0f;
         out.tilt = 0f;
         out.offsetY = 0f;
 
@@ -541,152 +634,181 @@ public class EyeView extends View {
         switch (emotion) {
             // ================= 中性 =================
             case NEUTRAL:
+                // NOMI 待机眼：竖直椭圆描边 0 0，弯度比之前的 ∩ 收敛很多
                 break;
 
             // ================= 笑 =================
             case HAPPY:
-                // 只是"微笑"，眼睛基本不变，微微上弯一点
-                out.heightScale = 0.95f;
-                out.bow = 0.10f;
+                // NOMI 招牌笑眼：半椭圆的 ∩ 弧，和参考图一致
+                out.arcSpan = SPAN_SMILE;
+                out.widthScale = 1.02f;
+                out.offsetY = -0.02f;
                 break;
 
             case LAUGHING:
-                // 真笑（Duchenne）时下眼睑往上顶，眼睛眯成向上弯的月牙。
-                // 注意这个月牙不是"画了个月牙"，是高度压扁 + 两端下沉的同一个眼型。
-                out.lidOpen = 0.50f;
-                out.heightScale = 0.52f;
-                out.bow = 0.40f;
-                out.offsetY = -0.06f;
+                // 笑得更眯：弧面更扁、更宽
+                out.arcSpan = SPAN_SMILE;
+                out.heightScale = 0.85f;
+                out.widthScale = 1.06f;
+                out.offsetY = -0.03f;
                 break;
 
             case FUNNY:
-                // 笑到睁不开眼，比 LAUGHING 更眯
-                out.lidOpen = 0.40f;
-                out.heightScale = 0.44f;
-                out.bow = 0.46f;
-                out.offsetY = -0.08f;
+                // 笑到睁不开眼，压成两条扁弧
+                out.arcSpan = 178f;
+                out.heightScale = 0.70f;
+                out.widthScale = 1.06f;
+                out.offsetY = -0.05f;
                 break;
 
             case LOVING:
-                // 弯月但眼睛还睁着 —— 靠"睁大 + 上弯"和 LAUGHING 区分
-                out.lidOpen = 0.78f;
+                // 睁大一点的笑眼
+                out.arcSpan = SPAN_SMILE;
+                out.heightScale = 1.02f;
                 out.widthScale = 1.08f;
-                out.bow = 0.30f;
-                out.offsetY = -0.05f;
+                out.offsetY = -0.04f;
                 break;
 
             case KISSY:
-                out.lidOpen = 0.70f;
-                out.heightScale = 0.92f;
-                out.bow = 0.34f;
-                out.offsetY = -0.05f;
+                out.arcSpan = 188f;
+                out.widthScale = 1f;
+                out.heightScale = 0.90f;
+                out.offsetY = -0.02f;
                 break;
 
             // ================= 得意 / 酷 =================
             case CONFIDENT:
-                out.lidOpen = 0.58f;
-                out.heightScale = 0.90f;
-                out.tilt = raise * 0.20f;
-                out.offsetY = -0.03f;
+                // 半眯的弧线，微微上挑
+                out.arcSpan = 195f;
+                out.widthScale = 1f;
+                out.heightScale = 0.78f;
+                out.tilt = raise * 7f;
+                out.offsetY = -0.02f;
                 break;
 
             case COOL:
-                // 压成一条缝，像戴了墨镜
-                out.lidOpen = 0.42f;
+                // 压成两条窄窄的弧，像一副墨镜的轮廓
+                out.arcSpan = 185f;
+                out.heightScale = 0.42f;
                 out.widthScale = 1.06f;
-                out.heightScale = 0.82f;
-                out.tilt = raise * 0.12f;
+                out.tilt = raise * 4f;
+                out.offsetY = -0.01f;
                 break;
 
             // ================= 调皮（左右不对称）=================
             case WINKING:
-                // 闭的是右眼（用户视角），留左眼 —— 顺序反了会像在抽筋
-                out.lidOpen = isLeftEye ? 1f : 0f;
+                // 闭的是右眼（用户视角），留左眼待机椭圆
+                if (!isLeftEye) {
+                    out.arcSpan = SPAN_SMILE;
+                    out.heightScale = 0.28f;
+                    out.widthScale = 1f;
+                    out.offsetY = 0.04f;
+                }
                 break;
 
             case SILLY:
-                out.lidOpen = isLeftEye ? 1f : 0.55f;
-                out.tilt = isLeftEye ? 0f : droop * 0.18f;
-                out.offsetY = -0.03f;
+                if (!isLeftEye) {
+                    out.arcSpan = SPAN_SMILE;
+                    out.heightScale = 0.55f;
+                    out.widthScale = 1f;
+                    out.tilt = droop * 6f;
+                    out.offsetY = -0.03f;
+                }
                 break;
 
             // ================= 负面 =================
             case SAD:
-                out.heightScale = 0.82f;
-                out.bow = -0.12f;          // 负值 = 向下弯（∪），和笑眼的 ∩ 相反
-                out.tilt = droop * 0.22f;
-                out.offsetY = 0.10f;
+                // 整只椭圆眼往外耷拉、往下沉
+                out.heightScale = 0.92f;
+                out.tilt = droop * 12f;
+                out.offsetY = 0.08f;
                 break;
 
             case CRYING:
+                // 挤成两条倾斜的扁弧
+                out.arcSpan = 200f;
+                out.heightScale = 0.62f;
                 out.widthScale = 0.95f;
-                out.heightScale = 0.72f;
-                out.bow = -0.20f;
-                out.tilt = droop * 0.30f;
-                out.offsetY = 0.16f;
+                out.tilt = droop * 20f;
+                out.offsetY = 0.12f;
                 break;
 
             case ANGRY:
-                out.lidOpen = 0.55f;       // 上眼睑下压
-                out.widthScale = 0.92f;
-                out.tilt = raise * 0.26f;  // 内眼角下压 → 外眼角上挑
+                // 内眼角下压、外眼角上挑：斜着的椭圆眼
+                out.widthScale = 0.76f;
+                out.heightScale = 0.86f;
+                out.tilt = raise * 16f;
+                out.offsetY = 0.02f;
                 break;
 
             // ================= 惊讶 =================
             case SURPRISED:
-                out.widthScale = 1.12f;
-                out.heightScale = 1.18f;
+                // 整圈椭圆形描边 O，比待机眼更宽更圆
+                out.arcSpan = SPAN_OVAL;
+                out.widthScale = 1.0f;
+                out.heightScale = 1.04f;
                 break;
 
             case SHOCKED:
-                out.widthScale = 1.20f;
-                out.heightScale = 1.30f;
-                out.offsetY = -0.03f;
+                out.arcSpan = SPAN_OVAL;
+                out.widthScale = 1.12f;
+                out.heightScale = 1.20f;
+                out.offsetY = -0.02f;
                 break;
 
             // ================= 其他 =================
             case EMBARRASSED:
-                // 低头躲闪
-                out.lidOpen = 0.55f;
-                out.heightScale = 0.90f;
-                out.offsetY = 0.14f;
-                out.tilt = droop * 0.10f;
+                // 椭圆眼变小、往下躲，微微外耷
+                out.widthScale = 0.68f;
+                out.heightScale = 0.88f;
+                out.offsetY = 0.12f;
+                out.tilt = droop * 6f;
                 break;
 
             case THINKING:
-                // 一只眼半闭 + 那只眼外侧略微下垂，比两只眼一起眯更像"在想事情"
-                out.lidOpen = isLeftEye ? 1f : 0.45f;
-                out.tilt = isLeftEye ? 0f : droop * 0.14f;
-                out.offsetY = -0.06f;
+                // 一只眼待机睁着，另一只眼眯起来上瞟
+                if (isLeftEye) {
+                    out.offsetY = -0.03f;
+                } else {
+                    out.arcSpan = 190f;
+                    out.heightScale = 0.62f;
+                    out.widthScale = 1f;
+                    out.tilt = droop * 9f;
+                    out.offsetY = -0.07f;
+                }
                 break;
 
             case CONFUSED:
-                // 翻白眼：眼睛整体上翻
-                out.lidOpen = 0.70f;
-                out.heightScale = 0.95f;
+                // 翻白眼：椭圆眼整体上翻
+                out.arcSpan = SPAN_OVAL;
+                out.heightScale = 1.04f;
                 out.offsetY = -0.14f;
-                out.tilt = droop * 0.10f;
+                out.tilt = droop * 4f;
                 break;
 
             case RELAXED:
-                out.lidOpen = 0.55f;
-                out.heightScale = 0.90f;
-                out.bow = 0.16f;
+                // 柔和的笑眼弧，但没有 HAPPY 那么扁
+                out.arcSpan = 190f;
+                out.heightScale = 0.75f;
+                out.widthScale = 1.02f;
                 out.offsetY = -0.02f;
                 break;
 
             case SLEEPY:
-                out.lidOpen = 0.28f;
+                // 闭成两条浅浅的弧线
+                out.arcSpan = SPAN_SMILE;
+                out.widthScale = 0.95f;
+                out.heightScale = 0.22f;
+                out.tilt = droop * 5f;
                 out.offsetY = 0.08f;
-                out.tilt = droop * 0.10f;
                 break;
 
             case DELICIOUS:
-                // 馋：眼睛上瞟，微微上弯
-                out.widthScale = 1.05f;
-                out.heightScale = 1.05f;
-                out.bow = 0.18f;
-                out.offsetY = -0.12f;
+                // 馋：笑眼往上瞟
+                out.arcSpan = SPAN_SMILE;
+                out.heightScale = 1.0f;
+                out.widthScale = 1.06f;
+                out.offsetY = -0.08f;
                 break;
 
             default:
@@ -742,6 +864,11 @@ public class EyeView extends View {
 
     private void step(long now) {
         // ---- 眨眼 ----
+        // 待机双眨眼的第二下
+        if (secondBlinkAt > 0L && now >= secondBlinkAt && blinkStartedAt < 0L) {
+            secondBlinkAt = -1L;
+            blinkStartedAt = now;
+        }
         if (blinkStartedAt < 0L && now >= nextBlinkAt) {
             blinkStartedAt = now;
         }
@@ -766,6 +893,7 @@ public class EyeView extends View {
             alpha = 1f - (float) Math.exp(-dt / EMOTION_TAU_MS);
         }
         lastFrameMs = now;
+        emotionAgeMs += dt;
 
         approach(leftExpr, targetLeft, alpha);
         approach(rightExpr, targetRight, alpha);
@@ -781,15 +909,165 @@ public class EyeView extends View {
         gazeX += (targetGazeX - gazeX) * gazeAlpha;
         gazeY += (targetGazeY - gazeY) * gazeAlpha;
 
+        // ---- 说话音量 ----
+        // 音频流停了外部未必会记得清零，超时自动回落
+        if (lastVoiceUpdateAt > 0L && now - lastVoiceUpdateAt > SPEECH_TIMEOUT_MS) {
+            targetVoiceLevel = 0f;
+        }
+        float voiceAlpha = 1f - (float) Math.exp(-dt / SPEECH_TAU_MS);
+        voiceLevel += (targetVoiceLevel - voiceLevel) * voiceAlpha;
+
+        // ---- 待机自发小动作 ----
+        updateIdle(now, dt);
+
         // ---- 呼吸 ----
         breathPhase = (now % BREATH_PERIOD_MS) / (float) BREATH_PERIOD_MS;
     }
 
+    // ================================================================
+    //  待机小动作（idle director）
+    // ================================================================
+
+    private void updateIdle(long now, long dt) {
+        if (idleAction != IDLE_NONE) {
+            if (now - idleStartedAt >= idleDurationMs) {
+                finishIdleAction(now);
+            }
+        } else if (canStartIdle(now) && now >= nextIdleAt) {
+            startRandomIdle(now);
+        }
+
+        // 待机视线偏移也要平滑，不能瞬移
+        float idleAlpha = 1f - (float) Math.exp(-dt / IDLE_GAZE_TAU_MS);
+        idleGazeX += (idleGazeTargetX - idleGazeX) * idleAlpha;
+        idleGazeY += (idleGazeTargetY - idleGazeY) * idleAlpha;
+    }
+
+    private boolean canStartIdle(long now) {
+        // 只在"待机且安静"时自娱自乐：不在说话、不在眨眼中
+        if (emotion != Emotion.NEUTRAL) return false;
+        if (voiceLevel > 0.04f || targetVoiceLevel > 0.04f) return false;
+        if (blinkStartedAt >= 0L || secondBlinkAt > 0L) return false;
+        return now - emotionSetAt >= IDLE_SETTLE_MS;
+    }
+
+    private static long randomIdleGap() {
+        return IDLE_MIN_GAP_MS
+                + (long) (Math.random() * (IDLE_MAX_GAP_MS - IDLE_MIN_GAP_MS));
+    }
+
+    private static long rand(long range) {
+        return (long) (Math.random() * range);
+    }
+
+    private void triggerBlink(long now) {
+        if (blinkStartedAt < 0L) {
+            blinkStartedAt = now;
+        }
+    }
+
+    private void startRandomIdle(long now) {
+        idleStartedAt = now;
+        idleGazeTargetX = 0f;
+        idleGazeTargetY = 0f;
+        applyEmotion(Emotion.NEUTRAL, targetLeft, true);
+        applyEmotion(Emotion.NEUTRAL, targetRight, false);
+
+        int r = (int) (Math.random() * 100);
+        if (r < 15) {
+            // 瞟左边
+            idleAction = IDLE_LOOK_LEFT;
+            idleGazeTargetX = -0.85f;
+            idleDurationMs = 520 + rand(320);
+        } else if (r < 30) {
+            // 瞟右边
+            idleAction = IDLE_LOOK_RIGHT;
+            idleGazeTargetX = 0.85f;
+            idleDurationMs = 520 + rand(320);
+        } else if (r < 40) {
+            // 抬头看看
+            idleAction = IDLE_LOOK_UP;
+            idleGazeTargetY = -1.0f;
+            targetLeft.heightScale = 1.05f;
+            targetRight.heightScale = 1.05f;
+            idleDurationMs = 650 + rand(300);
+        } else if (r < 54) {
+            // 偷偷笑一下
+            idleAction = IDLE_SMILE;
+            applyEmotion(Emotion.HAPPY, targetLeft, true);
+            applyEmotion(Emotion.HAPPY, targetRight, false);
+            idleDurationMs = 880 + rand(450);
+            triggerBlink(now);
+        } else if (r < 67) {
+            // 好奇：一只眼眯起来，像"嗯？"
+            idleAction = IDLE_CURIOUS;
+            idleGazeTargetY = -0.35f;
+            targetLeft.offsetY = -0.02f;
+            targetRight.arcSpan = 190f;
+            targetRight.heightScale = 0.58f;
+            targetRight.widthScale = 1f;
+            targetRight.tilt = -9f;
+            targetRight.offsetY = -0.06f;
+            idleDurationMs = 900 + rand(450);
+            triggerBlink(now);
+        } else if (r < 77) {
+            // 快速眨一只眼
+            idleAction = IDLE_WINK;
+            targetRight.arcSpan = SPAN_SMILE;
+            targetRight.heightScale = 0.26f;
+            targetRight.widthScale = 1f;
+            targetRight.offsetY = 0.04f;
+            idleDurationMs = 420 + rand(180);
+        } else if (r < 87) {
+            // 连眨两下
+            idleAction = IDLE_DOUBLE_BLINK;
+            idleDurationMs = 420;
+            triggerBlink(now);
+            secondBlinkAt = now + IDLE_DOUBLE_BLINK_GAP_MS;
+        } else if (r < 94) {
+            // 旁边冒个小闪光
+            idleAction = IDLE_TWINKLE;
+            idleDurationMs = 1200 + rand(300);
+        } else {
+            // 伸个懒腰：眼睛先拉长一点
+            idleAction = IDLE_STRETCH;
+            targetLeft.heightScale = 1.07f;
+            targetRight.heightScale = 1.07f;
+            targetLeft.widthScale = NEUTRAL_WIDTH_SCALE * 0.97f;
+            targetRight.widthScale = NEUTRAL_WIDTH_SCALE * 0.97f;
+            idleDurationMs = 780 + rand(220);
+        }
+    }
+
+    private void finishIdleAction(long now) {
+        int finished = idleAction;
+        idleAction = IDLE_NONE;
+        idleGazeTargetX = 0f;
+        idleGazeTargetY = 0f;
+        secondBlinkAt = -1L;
+        // 回到当前情绪对应的眼型（此时一定是 NEUTRAL）
+        applyEmotion(emotion, targetLeft, true);
+        applyEmotion(emotion, targetRight, false);
+        // 变了眼型的动作收尾时也眨一下，用眨眼盖住回弹的形变
+        if (finished == IDLE_SMILE || finished == IDLE_CURIOUS
+                || finished == IDLE_WINK || finished == IDLE_STRETCH) {
+            triggerBlink(now);
+        }
+        nextIdleAt = now + randomIdleGap();
+    }
+
+    /** 外部情绪打断待机动作时清理状态；目标的恢复交给调用方。 */
+    private void cancelIdleAction() {
+        idleAction = IDLE_NONE;
+        idleGazeTargetX = 0f;
+        idleGazeTargetY = 0f;
+        secondBlinkAt = -1L;
+    }
+
     private static void approach(Expression cur, Expression target, float alpha) {
-        cur.lidOpen += (target.lidOpen - cur.lidOpen) * alpha;
+        cur.arcSpan += (target.arcSpan - cur.arcSpan) * alpha;
         cur.widthScale += (target.widthScale - cur.widthScale) * alpha;
         cur.heightScale += (target.heightScale - cur.heightScale) * alpha;
-        cur.bow += (target.bow - cur.bow) * alpha;
         cur.tilt += (target.tilt - cur.tilt) * alpha;
         cur.offsetY += (target.offsetY - cur.offsetY) * alpha;
     }
@@ -838,75 +1116,328 @@ public class EyeView extends View {
         float h = getHeight();
         if (w <= 0f || h <= 0f) return;
 
+        float breathRad = breathPhase * 2.0f * (float) Math.PI;
         // 呼吸：整体尺寸的极缓慢起伏
-        float breath = 1f + BREATH_AMPLITUDE
-                * (float) Math.sin(breathPhase * 2.0 * Math.PI);
+        float breath = 1f + BREATH_AMPLITUDE * (float) Math.sin(breathRad);
+        // 说话时眼睛微微膨胀、线宽略微变粗
+        float scale = breath * (1f + SPEECH_SCALE * voiceLevel);
 
-        float eyeW = w * EYE_WIDTH_RATIO * breath;
-        float eyeH = h * EYE_HEIGHT_RATIO * breath;
+        float eyeW = w * EYE_WIDTH_RATIO * scale;
+        float eyeH = h * EYE_HEIGHT_RATIO * scale;
         float gap = eyeW * EYE_GAP_RATIO;
+
+        eyePaint.setStrokeWidth(eyeW * STROKE_WIDTH_RATIO
+                * (1f + SPEECH_STROKE_BOOST * voiceLevel));
+        float accentStroke = eyeW * STROKE_WIDTH_RATIO * 0.58f;
+        accentPaint.setStrokeWidth(accentStroke);
 
         float centerY = h / 2f;
         float leftCx = w / 2f - gap / 2f;
         float rightCx = w / 2f + gap / 2f;
 
-        drawEye(canvas, leftCx, centerY, eyeW, eyeH, leftExpr);
-        drawEye(canvas, rightCx, centerY, eyeW, eyeH, rightExpr);
+        // 大笑时上下轻弹：只有眼型形变没有二级动作，表情会像一张静止的图
+        float bounce = 0f;
+        if (emotion == Emotion.LAUGHING || emotion == Emotion.FUNNY) {
+            float ramp = clamp((emotionAgeMs - 120L) / 250f, 0f, 1f);
+            float freq = emotion == Emotion.LAUGHING ? 3.2f : 4.0f;
+            float amp = emotion == Emotion.LAUGHING ? 0.032f : 0.026f;
+            bounce = (float) Math.sin(emotionAgeMs / 1000.0 * 2.0 * Math.PI * freq) * amp * ramp;
+        }
+
+        drawEye(canvas, leftCx, centerY, eyeW, eyeH, leftExpr, bounce);
+        drawEye(canvas, rightCx, centerY, eyeW, eyeH, rightExpr, bounce);
+        drawAccents(canvas, eyeW, eyeH, leftCx, rightCx, centerY);
     }
 
     private void drawEye(Canvas canvas, float cx, float cy,
-                         float w, float h, Expression e) {
+                         float w, float h, Expression e, float extraOffsetY) {
         float eyeW = w * e.widthScale;
         float eyeH = h * e.heightScale;
 
-        // 视线偏移：整只眼在眼窝范围内平移。两只眼同向移动，看起来才像"在看"
-        cx += gazeX * eyeW * GAZE_X_RANGE;
-        cy += gazeY * eyeH * GAZE_Y_RANGE;
+        // 视线偏移：人脸追踪 + 待机扫视叠加。两只眼同向移动，看起来才像"在看"
+        float gx = clamp(gazeX + idleGazeX, -1.15f, 1.15f);
+        float gy = clamp(gazeY + idleGazeY, -1.15f, 1.15f);
+        cx += gx * eyeW * GAZE_X_RANGE;
+        cy += gy * eyeH * GAZE_Y_RANGE;
 
-        // 上眼睑随开合收缩，下眼睑基本不动 —— 真眼是上睑往下盖，
-        // 不是上下对称地压扁。眨眼（blinkLid）和情绪的开合在这里相乘，
-        // 所以眯着眼的时候也能正常眨眼。
-        float lid = e.lidOpen * blinkLid;
-        float upperH = Math.max(eyeH * 0.5f * lid, minHalfHeight);
-        float lowerH = Math.max(eyeH * 0.5f, minHalfHeight);
+        float rx = eyeW * 0.5f;
+        // 眨眼把椭圆弧的垂直半径压到 0，弧线就自然摊平成一条圆头横线
+        float ry = eyeH * 0.5f * blinkLid;
+        float span = clamp(e.arcSpan, 1f, 360f);
 
-        // 闭合时整只眼略微下沉
-        float centerY = cy + e.offsetY * eyeH + (eyeH * 0.5f - upperH) * 0.5f;
+        // 弧线绕椭圆中心画，张角大于 180° 时下半截会伸到中心以下。
+        // 算出形状的视觉中心，再平移椭圆让视觉中心落在 cy 上。
+        float halfRad = (float) Math.toRadians(span * 0.5f);
+        float midShift = ry * (1f + (float) Math.cos(halfRad)) * 0.5f;
 
-        float hw = eyeW * 0.5f;
-        float dx = hw * CORNER_SHARPNESS;
-        float kUpper = upperH / BEZIER_MID_RATIO;
-        float kLower = lowerH / BEZIER_MID_RATIO;
+        int save = canvas.save();
+        canvas.translate(cx, cy + (e.offsetY + extraOffsetY) * eyeH);
+        // 约定 tilt 正值 = 左端低右端高，而 Canvas.rotate 正值是顺时针，
+        // 会把左端抬高，所以取负号。
+        canvas.rotate(-e.tilt);
+        canvas.translate(0f, midShift);
 
-        // 两个眼角。tilt 让左端低右端高（或反之）；bow 把两端一起压低，
-        // 中间不动 —— 形状于是向上弯成月牙。这就是"高兴眼"的全部原理。
-        float leftY = centerY + e.tilt * eyeH + e.bow * eyeH;
-        float rightY = centerY - e.tilt * eyeH + e.bow * eyeH;
-
-        eyePath.reset();
-        eyePath.moveTo(cx - hw, leftY);
-        // 上眼睑：左眼角 → 右眼角
-        eyePath.cubicTo(cx - hw + dx, leftY - kUpper,
-                cx + hw - dx, rightY - kUpper,
-                cx + hw, rightY);
-        // 下眼睑：右眼角 → 左眼角
-        eyePath.cubicTo(cx + hw - dx, rightY + kLower,
-                cx - hw + dx, leftY + kLower,
-                cx - hw, leftY);
-        eyePath.close();
-
-        // 光晕：把同一个形状整体放大后叠两层。用 canvas.scale 而不是
-        // setShadowLayer —— 后者会强制视图走软件层渲染。
-        for (int i = 0; i < HALO_SCALE.length; i++) {
-            float s = HALO_SCALE[i];
-            eyePaint.setAlpha(HALO_ALPHA[i]);
-            int save = canvas.save();
-            canvas.scale(s, s, cx, centerY);
+        if (ry < 0.5f) {
+            // 完全闭合：直接画横线，避免零高度椭圆的退化路径
+            canvas.drawLine(-rx, 0f, rx, 0f, eyePaint);
+        } else {
+            arcRect.set(-rx, -ry, rx, ry);
+            eyePath.reset();
+            // 以正上方（270°）为中心向两边展开，180° 即半椭圆 ∩
+            eyePath.addArc(arcRect, 270f - span * 0.5f, span);
             canvas.drawPath(eyePath, eyePaint);
-            canvas.restoreToCount(save);
+        }
+        canvas.restoreToCount(save);
+    }
+
+    // ================================================================
+    //  小装饰：线稿话筒 / 情绪道具 / 待机闪光
+    // ================================================================
+
+    private void drawAccents(Canvas canvas, float eyeW, float eyeH,
+                             float leftCx, float rightCx, float centerY) {
+        long now = nowMs();
+        float t = (now % 3_600_000L) / 1000f;
+        float topY = centerY - eyeH * 0.50f;
+        float appear = clamp(emotionAgeMs / 220f, 0f, 1f);
+
+        if (appear <= 0f) return;
+        int alpha255 = Math.round(255f * appear);
+
+        switch (emotion) {
+            case LOVING:
+            case KISSY: {
+                float pulse = 1f + 0.08f * (float) Math.sin(t * 3f);
+                float r = eyeW * (emotion == Emotion.LOVING ? 0.16f : 0.13f) * pulse;
+                float hx = rightCx + eyeW * 0.44f;
+                float hy = topY - eyeH * 0.02f
+                        + (float) Math.sin(t * 1.6f) * eyeH * 0.04f;
+                accentPaint.setAlpha(alpha255);
+                addHeart(hx, hy, r);
+                canvas.drawPath(accentPath, accentPaint);
+                break;
+            }
+
+            case CRYING: {
+                // 两只眼下面各两条交错下落的眼泪
+                float baseY = centerY + eyeH * 0.30f;
+                for (int side = 0; side < 2; side++) {
+                    float ex = side == 0 ? leftCx : rightCx;
+                    for (int k = 0; k < 2; k++) {
+                        float p = (t * 0.75f + k * 0.5f + side * 0.25f) % 1f;
+                        float a = p < 0.15f ? p / 0.15f : (1f - p) / 0.85f;
+                        float dropX = ex + (k == 0 ? -1f : 1f) * eyeW * 0.10f;
+                        float dropY = baseY + p * eyeH * 0.40f;
+                        accentPaint.setAlpha(Math.round(225f * appear * clamp(a, 0f, 1f)));
+                        addTear(dropX, dropY, eyeW * 0.09f * (1f - 0.2f * p));
+                        canvas.drawPath(accentPath, accentPaint);
+                    }
+                }
+                break;
+            }
+
+            case FUNNY: {
+                // 笑出眼泪：外眼角挂两滴
+                for (int side = 0; side < 2; side++) {
+                    float p = (t * 0.6f + side * 0.5f) % 1f;
+                    float a = p < 0.15f ? p / 0.15f : (1f - p) / 0.85f;
+                    float dropX = (side == 0 ? leftCx : rightCx)
+                            + (side == 0 ? -1f : 1f) * eyeW * 0.34f;
+                    float dropY = centerY + eyeH * 0.02f + p * eyeH * 0.26f;
+                    accentPaint.setAlpha(Math.round(220f * appear * clamp(a, 0f, 1f)));
+                    addTear(dropX, dropY, eyeW * 0.08f);
+                    canvas.drawPath(accentPath, accentPaint);
+                }
+                break;
+            }
+
+            case SLEEPY: {
+                // 右上方飘起来的 Z z z
+                for (int k = 0; k < 3; k++) {
+                    float p = (t * 0.32f + k * 0.33f) % 1f;
+                    float a = p < 0.2f ? p / 0.2f : (1f - p) / 0.8f;
+                    float r = eyeW * (0.12f - k * 0.02f);
+                    float zx = rightCx + eyeW * 0.40f + p * eyeW * 0.14f + k * eyeW * 0.05f;
+                    float zy = centerY - eyeH * 0.22f - p * eyeH * 0.36f - k * eyeW * 0.04f;
+                    accentPaint.setAlpha(Math.round(230f * appear * clamp(a, 0f, 1f)));
+                    addZ(zx, zy, r);
+                    canvas.drawPath(accentPath, accentPaint);
+                }
+                break;
+            }
+
+            case THINKING:
+            case CONFUSED: {
+                // 右上方的小问号，轻轻晃
+                float r = eyeW * 0.17f;
+                float qx = rightCx + eyeW * 0.40f
+                        + (float) Math.sin(t * 1.8f) * eyeW * 0.03f;
+                float qy = topY + eyeH * 0.02f
+                        + (float) Math.sin(t * 2.3f) * eyeH * 0.025f;
+                accentPaint.setAlpha(alpha255);
+                addQuestion(qx, qy, r);
+                canvas.drawPath(accentPath, accentPaint);
+                canvas.drawPoint(qx, qy + r * 0.95f, accentPaint);
+                break;
+            }
+
+            case SURPRISED:
+            case SHOCKED: {
+                float r = eyeW * (emotion == Emotion.SHOCKED ? 0.19f : 0.16f);
+                float ex = rightCx + eyeW * 0.42f;
+                float ey = topY + eyeH * 0.02f;
+                accentPaint.setAlpha(alpha255);
+                addExclamation(ex, ey, r);
+                canvas.drawPath(accentPath, accentPaint);
+                canvas.drawPoint(ex, ey + r * 0.85f, accentPaint);
+                break;
+            }
+
+            case EMBARRASSED: {
+                // 右上方一滴慢慢往下滑的汗
+                float drip = (t * 0.45f) % 1f;
+                float sy = topY + eyeH * 0.06f + drip * eyeH * 0.10f;
+                accentPaint.setAlpha(Math.round(230f * appear));
+                addTear(rightCx + eyeW * 0.42f, sy, eyeW * 0.09f);
+                canvas.drawPath(accentPath, accentPaint);
+                // 眼睛下面三条腮红斜线
+                accentPaint.setAlpha(Math.round(170f * appear));
+                float blushY = centerY + eyeH * 0.62f;
+                for (int side = 0; side < 2; side++) {
+                    float ex = side == 0 ? leftCx : rightCx;
+                    for (int k = -1; k <= 1; k++) {
+                        float bx = ex + k * eyeW * 0.10f;
+                        float half = eyeW * 0.055f;
+                        canvas.drawLine(bx + half * 0.45f, blushY - half,
+                                bx - half * 0.45f, blushY + half, accentPaint);
+                    }
+                }
+                break;
+            }
+
+            case ANGRY: {
+                // 两侧往上飘的小蒸汽
+                for (int side = 0; side < 2; side++) {
+                    float p = (t * 0.9f + side * 0.5f) % 1f;
+                    float a = p < 0.2f ? p / 0.2f : (1f - p) / 0.8f;
+                    float sx = (side == 0 ? leftCx : rightCx)
+                            + (side == 0 ? -1f : 1f) * eyeW * 0.30f;
+                    float sy = centerY - eyeH * 0.28f - p * eyeH * 0.22f;
+                    accentPaint.setAlpha(Math.round(220f * appear * clamp(a, 0f, 1f)));
+                    addSteam(sx, sy, eyeW * 0.11f);
+                    canvas.drawPath(accentPath, accentPaint);
+                }
+                break;
+            }
+
+            case HAPPY:
+            case LAUGHING:
+            case DELICIOUS:
+            case COOL:
+            case CONFIDENT:
+            case WINKING:
+            case SILLY: {
+                // 小闪光：闪一下停一下，别做成一直亮
+                float tw = 0.7f + 0.3f * (float) Math.sin(t * 4.2f);
+                accentPaint.setAlpha(Math.round(230f * appear));
+                addSparkle(rightCx + eyeW * 0.44f, topY + eyeH * 0.04f,
+                        eyeW * 0.12f * tw);
+                canvas.drawPath(accentPath, accentPaint);
+                if (emotion == Emotion.HAPPY || emotion == Emotion.LAUGHING
+                        || emotion == Emotion.COOL) {
+                    addSparkle(leftCx - eyeW * 0.40f,
+                            topY + eyeH * 0.10f + eyeH * 0.02f * (float) Math.cos(t * 3.1f),
+                            eyeW * 0.08f * (1.15f - 0.3f * tw));
+                    canvas.drawPath(accentPath, accentPaint);
+                }
+                break;
+            }
+
+            default:
+                break;
         }
 
-        eyePaint.setAlpha(255);
-        canvas.drawPath(eyePath, eyePaint);
+        // ---- 待机点缀：偶尔冒一下小闪光 / 偷笑时旁边飘一颗星 ----
+        if (idleAction == IDLE_TWINKLE || idleAction == IDLE_SMILE) {
+            float p = clamp((now - idleStartedAt) / (float) idleDurationMs, 0f, 1f);
+            float a = (float) Math.sin(p * Math.PI);
+            if (a > 0f) {
+                accentPaint.setAlpha(Math.round(220f * a));
+                float r = eyeW * 0.11f * (0.6f + 0.4f * a);
+                addSparkle(leftCx - eyeW * 0.40f,
+                        topY + eyeH * 0.04f - p * eyeH * 0.08f, r);
+                canvas.drawPath(accentPath, accentPaint);
+                addSparkle(rightCx + eyeW * 0.44f,
+                        topY + eyeH * 0.12f - p * eyeH * 0.06f, r * 0.75f);
+                canvas.drawPath(accentPath, accentPaint);
+            }
+        }
+    }
+
+    private void addHeart(float x, float y, float r) {
+        accentPath.reset();
+        accentPath.moveTo(x, y + 0.72f * r);
+        accentPath.cubicTo(x - 0.95f * r, y + 0.15f * r, x - 1.05f * r, y - 0.70f * r,
+                x - 0.50f * r, y - 0.72f * r);
+        accentPath.cubicTo(x - 0.20f * r, y - 0.74f * r, x, y - 0.48f * r,
+                x, y - 0.28f * r);
+        accentPath.cubicTo(x, y - 0.48f * r, x + 0.20f * r, y - 0.74f * r,
+                x + 0.50f * r, y - 0.72f * r);
+        accentPath.cubicTo(x + 1.05f * r, y - 0.70f * r, x + 0.95f * r, y + 0.15f * r,
+                x, y + 0.72f * r);
+        accentPath.close();
+    }
+
+    private void addTear(float x, float y, float r) {
+        accentPath.reset();
+        accentPath.moveTo(x, y - r);
+        accentPath.cubicTo(x + 0.35f * r, y - 0.40f * r, x + 0.72f * r, y, x + 0.62f * r, y + 0.38f * r);
+        accentPath.cubicTo(x + 0.50f * r, y + 0.85f * r, x - 0.50f * r, y + 0.85f * r, x - 0.62f * r, y + 0.38f * r);
+        accentPath.cubicTo(x - 0.72f * r, y, x - 0.35f * r, y - 0.40f * r, x, y - r);
+        accentPath.close();
+    }
+
+    private void addZ(float x, float y, float r) {
+        accentPath.reset();
+        accentPath.moveTo(x - r, y - r);
+        accentPath.lineTo(x + r, y - r);
+        accentPath.lineTo(x - r, y + r);
+        accentPath.lineTo(x + r, y + r);
+    }
+
+    private void addSparkle(float x, float y, float r) {
+        accentPath.reset();
+        float k = 0.18f * r;
+        accentPath.moveTo(x, y - r);
+        accentPath.quadTo(x + k, y - k, x + r, y);
+        accentPath.quadTo(x + k, y + k, x, y + r);
+        accentPath.quadTo(x - k, y + k, x - r, y);
+        accentPath.quadTo(x - k, y - k, x, y - r);
+        accentPath.close();
+    }
+
+    private void addQuestion(float x, float y, float r) {
+        accentPath.reset();
+        accentPath.moveTo(x - 0.55f * r, y - 0.25f * r);
+        accentPath.cubicTo(x - 0.55f * r, y - 0.95f * r,
+                x + 0.55f * r, y - 1.05f * r,
+                x + 0.55f * r, y - 0.30f * r);
+        accentPath.cubicTo(x + 0.55f * r, y + 0.10f * r,
+                x, y + 0.15f * r,
+                x, y + 0.55f * r);
+    }
+
+    private void addExclamation(float x, float y, float r) {
+        accentPath.reset();
+        accentPath.moveTo(x, y - r);
+        accentPath.lineTo(x, y + r * 0.25f);
+    }
+
+    private void addSteam(float x, float y, float r) {
+        accentPath.reset();
+        accentPath.moveTo(x, y + r);
+        accentPath.cubicTo(x - r * 0.8f, y + r * 0.35f,
+                x + r * 0.8f, y - r * 0.35f,
+                x, y - r);
     }
 }
