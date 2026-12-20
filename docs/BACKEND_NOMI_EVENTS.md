@@ -40,6 +40,7 @@
 | `type` | string | 是 | 固定 `"thinking"` |
 | `active` | boolean | 是 | `true` 进入思考态；`false` 结束思考态 |
 | `stage` | string | 否 | 可选调试/扩展字段，如 `"understanding"` / `"generating"` / `"tool"`；客户端当前忽略 |
+| `turn_id` | string/number | 否 | 可选轮次标识（服务端当前取本轮 `sentence_id`），用于服务端丢弃旧轮次迟到的 `false`；客户端当前忽略该字段 |
 
 ### 2.2 发送时机（重要）
 

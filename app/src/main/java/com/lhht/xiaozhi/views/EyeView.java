@@ -111,8 +111,8 @@ public class EyeView extends View {
     private static final float SPAN_OVAL = 360f;
     /** 笑眼 ∩：正好半椭圆，和参考图一致。 */
     private static final float SPAN_SMILE = 180f;
-    /** 待机眼睛的宽度比例：窄一点、高一点，才像 NOMI 的竖椭圆。 */
-    private static final float NEUTRAL_WIDTH_SCALE = 0.74f;
+    /** 待机眼睛的宽度比例：比照 NOMI 的竖胶囊，外轮廓宽高比约 0.6。 */
+    private static final float NEUTRAL_WIDTH_SCALE = 0.68f;
 
     // ---- 待机自发小动作（idle director）----
     // 参考 NOMI / 机器人眼睛动效的通用做法：待机不是完全静止，而是每隔几秒
@@ -214,6 +214,11 @@ public class EyeView extends View {
     private final Path eyePath = new Path();
     private final Path accentPath = new Path();
     private final RectF arcRect = new RectF();
+    /** 构造胶囊眼型路径时的临时点，避免每帧分配对象。 */
+    private float tmpPointX;
+    private float tmpPointY;
+    /** 胶囊弧线的视觉中心相对椭圆中心的偏移量，由 buildCapsulePath 计算。 */
+    private float capsuleShiftY;
 
     // ---- 当前形态（逐帧向目标插值）----
     private final Expression leftExpr = new Expression();
@@ -1782,30 +1787,27 @@ public class EyeView extends View {
         cy += gy * eyeH * GAZE_Y_RANGE;
 
         float rx = eyeW * 0.5f;
-        // 眨眼把椭圆弧的垂直半径压到 0，弧线就自然摊平成一条圆头横线
+        // 眨眼把胶囊弧的垂直半径压到 0，弧线就自然摊平成一条圆头横线
         float ry = eyeH * 0.5f * blinkLid;
         float span = clamp(e.arcSpan, 1f, 360f);
 
-        // 弧线绕椭圆中心画，张角大于 180° 时下半截会伸到中心以下。
-        // 算出形状的视觉中心，再平移椭圆让视觉中心落在 cy 上。
-        float halfRad = (float) Math.toRadians(span * 0.5f);
-        float midShift = ry * (1f + (float) Math.cos(halfRad)) * 0.5f;
+        boolean collapsed = ry < 0.5f;
+        if (!collapsed) {
+            // 先构造路径，同时算出形状视觉中心相对椭圆中心的偏移
+            buildCapsulePath(rx, ry, span);
+        }
 
         int save = canvas.save();
         canvas.translate(cx, cy + (e.offsetY + extraOffsetY) * eyeH);
         // 约定 tilt 正值 = 左端低右端高，而 Canvas.rotate 正值是顺时针，
         // 会把左端抬高，所以取负号。
         canvas.rotate(-e.tilt);
-        canvas.translate(0f, midShift);
 
-        if (ry < 0.5f) {
-            // 完全闭合：直接画横线，避免零高度椭圆的退化路径
+        if (collapsed) {
+            // 完全闭合：直接画横线，避免零高度胶囊的退化路径
             canvas.drawLine(-rx, 0f, rx, 0f, eyePaint);
         } else {
-            arcRect.set(-rx, -ry, rx, ry);
-            eyePath.reset();
-            // 以正上方（270°）为中心向两边展开，180° 即半椭圆 ∩
-            eyePath.addArc(arcRect, 270f - span * 0.5f, span);
+            canvas.translate(0f, capsuleShiftY);
             canvas.drawPath(eyePath, eyePaint);
         }
         canvas.restoreToCount(save);
@@ -2062,6 +2064,122 @@ public class EyeView extends View {
                 float pulse = 0.5f + 0.5f * (float) Math.sin(t * 4.2f - k * 0.9f);
                 accentPaint.setAlpha(Math.round(255f * (0.30f + 0.70f * pulse)));
                 canvas.drawPoint(baseX + k * step, baseY, accentPaint);
+            }
+        }
+    }
+
+    /**
+     * 在胶囊/圆角矩形轮廓上截取一段连续路径。
+     *
+     * <p>{@code spanDeg = 360} 是完整胶囊（NOMI 的「0 0」），{@code 180} 是上半圈
+     * 的 ∩ 笑眼，中间按周长比例对称地留出底部开口。这样从笑眼变成圆眼时路径始终
+     * 是同一个图形族，不会中途从椭圆切换成圆角矩形而闪一下旧眼型。
+     *
+     * <p>路径按固定步数采样成折线，步长约几个 dp，抗锯齿下与真实曲线无差别；
+     * 相比每帧拼多段 arcTo 代码更短，也不会有切线接缝。
+     */
+    private void buildCapsulePath(float rx, float ry, float spanDeg) {
+        eyePath.reset();
+        float R = Math.min(rx, ry);
+        if (spanDeg >= 359.5f) {
+            // 几乎闭合：直接画完整圆角矩形，避免首尾圆头在接缝处叠出一个小鼓包
+            arcRect.set(-rx, -ry, rx, ry);
+            eyePath.addRoundRect(arcRect, R, R, Path.Direction.CW);
+            capsuleShiftY = 0f;
+            return;
+        }
+
+        float halfPi = (float) (Math.PI * 0.5);
+        float arcLen = halfPi * R;                  // 四分之一圆弧的长度
+        float straight = 2f * Math.abs(ry - rx);    // 一条直边的长度（竖胶囊是侧边，横胶囊是顶/底边）
+        float perimeter = 4f * arcLen + 2f * straight;
+
+        float f = clamp(spanDeg, 1f, 359.4f) / 360f;
+        float start = perimeter * (1f - f * 0.5f);
+        float length = perimeter * f;
+        final int steps = 64;
+
+        capsulePointAt(start, rx, ry, R, arcLen, straight);
+        // 此时 tmpPointY 是开口两端的高度，弧线视觉中心在 (-ry + tmpPointY) / 2，
+        // 平移到原点即可让眼睛围绕 cy 居中
+        capsuleShiftY = (ry - tmpPointY) * 0.5f;
+        eyePath.moveTo(tmpPointX, tmpPointY);
+        for (int i = 1; i <= steps; i++) {
+            float s = start + length * i / (float) steps;
+            capsulePointAt(s, rx, ry, R, arcLen, straight);
+            eyePath.lineTo(tmpPointX, tmpPointY);
+        }
+    }
+
+    /** 取胶囊轮廓上顺时针距离"顶部中点"为 s 的点，结果写入 tmpPointX/tmpPointY。 */
+    private void capsulePointAt(float s, float rx, float ry, float R,
+                                float arcLen, float straight) {
+        float halfPi = (float) (Math.PI * 0.5);
+        float perimeter = 4f * arcLen + 2f * straight;
+        s = s % perimeter;
+        if (s < 0f) s += perimeter;
+
+        if (ry >= rx) {
+            // 竖胶囊：顶部中点在 (0,-ry)，先沿右上圆弧 → 右侧直边 → 下圆弧 → 左侧直边
+            float d = ry - R; // 上下半圆的圆心 y 坐标 ±d
+            if (s <= arcLen) {
+                float ang = -halfPi + (s / arcLen) * halfPi;
+                tmpPointX = R * (float) Math.cos(ang);
+                tmpPointY = -d + R * (float) Math.sin(ang);
+            } else if (s <= arcLen + straight) {
+                float t = (s - arcLen) / straight;
+                tmpPointX = R;
+                tmpPointY = -d + t * 2f * d;
+            } else if (s <= 2f * arcLen + straight) {
+                float ang = ((s - arcLen - straight) / arcLen) * halfPi;
+                tmpPointX = R * (float) Math.cos(ang);
+                tmpPointY = d + R * (float) Math.sin(ang);
+            } else if (s <= 3f * arcLen + straight) {
+                float ang = halfPi + ((s - 2f * arcLen - straight) / arcLen) * halfPi;
+                tmpPointX = R * (float) Math.cos(ang);
+                tmpPointY = d + R * (float) Math.sin(ang);
+            } else if (s <= 3f * arcLen + 2f * straight) {
+                float t = (s - 3f * arcLen - straight) / straight;
+                tmpPointX = -R;
+                tmpPointY = d - t * 2f * d;
+            } else {
+                float ang = (float) Math.PI
+                        + ((s - 3f * arcLen - 2f * straight) / arcLen) * halfPi;
+                tmpPointX = R * (float) Math.cos(ang);
+                tmpPointY = -d + R * (float) Math.sin(ang);
+            }
+        } else {
+            // 横胶囊：顶部中点在 (0,-ry) 的直边中点，先走顶边右半 → 右半圆 → 底边 → 左半圆
+            float dx = rx - R;
+            float half = dx; // 顶边一半长度
+            if (s <= half) {
+                tmpPointX = s;
+                tmpPointY = -R;
+            } else if (s <= half + arcLen) {
+                float ang = -halfPi + ((s - half) / arcLen) * halfPi;
+                tmpPointX = dx + R * (float) Math.cos(ang);
+                tmpPointY = R * (float) Math.sin(ang);
+            } else if (s <= half + 2f * arcLen) {
+                float ang = ((s - half - arcLen) / arcLen) * halfPi;
+                tmpPointX = dx + R * (float) Math.cos(ang);
+                tmpPointY = R * (float) Math.sin(ang);
+            } else if (s <= half + 2f * arcLen + 2f * dx) {
+                float t = s - half - 2f * arcLen;
+                tmpPointX = dx - t;
+                tmpPointY = R;
+            } else if (s <= half + 3f * arcLen + 2f * dx) {
+                float ang = halfPi + ((s - half - 2f * arcLen - 2f * dx) / arcLen) * halfPi;
+                tmpPointX = -dx + R * (float) Math.cos(ang);
+                tmpPointY = R * (float) Math.sin(ang);
+            } else if (s <= half + 4f * arcLen + 2f * dx) {
+                float ang = (float) Math.PI
+                        + ((s - half - 3f * arcLen - 2f * dx) / arcLen) * halfPi;
+                tmpPointX = -dx + R * (float) Math.cos(ang);
+                tmpPointY = R * (float) Math.sin(ang);
+            } else {
+                float t = s - (half + 4f * arcLen + 2f * dx);
+                tmpPointX = -dx + t;
+                tmpPointY = -R;
             }
         }
     }
