@@ -132,53 +132,104 @@
 
     </androidx.constraintlayout.widget.ConstraintLayout>
 
-    <!-- 底部控制按钮区域 -->
-    <LinearLayout
+    <!-- 底部控制按钮区域：百分比宽度 + 1:1 比例 + 上限 64/72dp。
+         固定 dp + 大边距在小屏/大字体缩放设备上总宽会超过屏幕，导致左右按钮被裁切；
+         这里用 ConstraintLayout 水平链自动收缩并保持按钮是正圆。 -->
+    <androidx.constraintlayout.widget.ConstraintLayout
         android:id="@+id/controlsContainer"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginBottom="32dp"
-        android:gravity="center"
-        android:orientation="horizontal"
-        android:padding="16dp"
-        app:layout_constraintBottom_toBottomOf="parent">
+        android:layout_marginBottom="28dp"
+        android:paddingStart="8dp"
+        android:paddingTop="4dp"
+        android:paddingEnd="8dp"
+        android:paddingBottom="4dp"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent">
 
         <ImageButton
             android:id="@+id/muteButton"
-            android:layout_width="64dp"
-            android:layout_height="64dp"
-            android:layout_marginEnd="32dp"
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            android:layout_marginStart="4dp"
+            android:layout_marginEnd="4dp"
             android:background="@drawable/bg_circle_button"
             android:contentDescription="静音"
-            android:src="@drawable/ic_mic_off" />
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_mic_off"
+            app:layout_constraintBottom_toBottomOf="parent"
+            app:layout_constraintDimensionRatio="1:1"
+            app:layout_constraintEnd_toStartOf="@id/hangupButton"
+            app:layout_constraintHorizontal_chainStyle="packed"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toTopOf="parent"
+            app:layout_constraintWidth_max="64dp"
+            app:layout_constraintWidth_percent="0.18" />
 
         <ImageButton
             android:id="@+id/hangupButton"
-            android:layout_width="72dp"
-            android:layout_height="72dp"
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            android:layout_marginStart="4dp"
+            android:layout_marginEnd="4dp"
             android:background="@drawable/bg_circle_button_red"
             android:contentDescription="挂断"
-            android:src="@drawable/ic_call_end" />
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_call_end"
+            app:layout_constraintBottom_toBottomOf="parent"
+            app:layout_constraintDimensionRatio="1:1"
+            app:layout_constraintEnd_toStartOf="@id/speakerButton"
+            app:layout_constraintStart_toEndOf="@id/muteButton"
+            app:layout_constraintTop_toTopOf="parent"
+            app:layout_constraintWidth_max="72dp"
+            app:layout_constraintWidth_percent="0.20" />
 
         <ImageButton
             android:id="@+id/speakerButton"
-            android:layout_width="64dp"
-            android:layout_height="64dp"
-            android:layout_marginStart="32dp"
-            android:layout_marginEnd="32dp"
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            android:layout_marginStart="4dp"
+            android:layout_marginEnd="4dp"
             android:background="@drawable/bg_circle_button"
             android:contentDescription="扬声器"
-            android:src="@drawable/ic_volume_up" />
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_volume_up"
+            app:layout_constraintBottom_toBottomOf="parent"
+            app:layout_constraintDimensionRatio="1:1"
+            app:layout_constraintEnd_toStartOf="@id/previewButton"
+            app:layout_constraintStart_toEndOf="@id/hangupButton"
+            app:layout_constraintTop_toTopOf="parent"
+            app:layout_constraintWidth_max="64dp"
+            app:layout_constraintWidth_percent="0.18" />
 
         <ImageButton
             android:id="@+id/previewButton"
-            android:layout_width="64dp"
-            android:layout_height="64dp"
+            android:layout_width="0dp"
+            android:layout_height="0dp"
+            android:layout_marginStart="4dp"
+            android:layout_marginEnd="4dp"
             android:background="@drawable/bg_circle_button"
             android:contentDescription="预览"
-            android:src="@drawable/baseline_videocam_24" />
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/baseline_videocam_24"
+            app:layout_constraintBottom_toBottomOf="parent"
+            app:layout_constraintDimensionRatio="1:1"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintStart_toEndOf="@id/speakerButton"
+            app:layout_constraintTop_toTopOf="parent"
+            app:layout_constraintWidth_max="64dp"
+            app:layout_constraintWidth_percent="0.18" />
 
-    </LinearLayout>
+    </androidx.constraintlayout.widget.ConstraintLayout>
 
     <!-- 提示文本 -->
     <TextView

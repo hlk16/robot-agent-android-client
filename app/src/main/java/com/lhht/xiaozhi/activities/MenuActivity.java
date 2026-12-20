@@ -5,7 +5,6 @@ import android.content.Intent;
 import android.os.Bundle;
 import android.widget.Button;
 import android.widget.TextView;
-import android.widget.Toast;
 
 import androidx.activity.EdgeToEdge;
 import androidx.appcompat.app.AppCompatActivity;
@@ -18,10 +17,6 @@ public class MenuActivity extends AppCompatActivity {
     private TextView mtext;
     private Button mtableRobot;
     private Button mnbIot;
-    private Button more;
-
-    private Button manus;
-    private Button navgation;
     private Button chat;
 
 
@@ -39,9 +34,6 @@ public class MenuActivity extends AppCompatActivity {
         mtext= findViewById(R.id.textView);
         mtableRobot= findViewById(R.id.tableRobot);
         mnbIot= findViewById(R.id.nbIot);
-        more= findViewById(R.id.morePluge);
-        manus= findViewById(R.id.manus);
-
 
         chat=findViewById(R.id.chat);
 
@@ -54,14 +46,6 @@ public class MenuActivity extends AppCompatActivity {
             //跳转到物联网界面
             Intent intent = new Intent(MenuActivity.this, NBIOTActivity.class);
             startActivity(intent);
-        });
-        more.setOnClickListener(view -> {
-            Toast.makeText(this, "敬请期待", Toast.LENGTH_SHORT).show();
-        });
-
-        manus.setOnClickListener(view -> {
-            Toast.makeText(this, "敬请期待", Toast.LENGTH_SHORT).show();
-
         });
 
         chat.setOnClickListener(view -> {
